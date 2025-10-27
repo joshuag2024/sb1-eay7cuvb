@@ -1,0 +1,1 @@
+-- Drop existing triggers to avoid c

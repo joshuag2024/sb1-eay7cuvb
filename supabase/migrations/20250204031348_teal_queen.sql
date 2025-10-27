@@ -1,0 +1,123 @@
+-- Drop existing triggers and functions
+DROP TRIGGER IF EXISTS on_auth_user_created ON auth.users;
+DROP FUNCTION IF EXISTS handle_new_user();
+
+-- Create error logging table
+CREATE TABLE IF NOT EXISTS auth_errors (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id uuid REFERENCES auth.users(id),
+    error_type text NOT NULL,
+    error_message text,
+    created_at timestamptz DEFAULT now()
+);
+
+-- Create profiles table with minimal required structure
+CREATE TABLE IF NOT EXISTS profiles (
+    id uuid PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+    email text NOT NULL,
+    name text,
+    role text NOT NULL DEFAULT 'investor',
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT profiles_role_check CHECK (role IN ('investor', 'lender', 'broker', 'wholesaler'))
+);
+
+-- Enable RLS
+ALTER TABLE profiles ENABLE ROW LEVEL SECURITY;
+ALTER TABLE auth_errors ENABLE ROW LEVEL SECURITY;
+
+-- Drop existing policies
+DROP POLICY IF EXISTS "Public profiles are viewable by everyone" ON profiles;
+DROP POLICY IF EXISTS "Users can update own profile" ON profiles;
+DROP POLICY IF EXISTS "Users can insert own profile" ON profiles;
+
+-- Create RLS policies
+CREATE POLICY "Public profiles are viewable by everyone"
+    ON profiles FOR SELECT
+    USING (true);
+
+CREATE POLICY "Users can update own profile"
+    ON profiles FOR UPDATE
+    USING (auth.uid() = id);
+
+CREATE POLICY "Users can insert own profile"
+    ON profiles FOR INSERT
+    WITH CHECK (auth.uid() = id);
+
+-- Create robust function to handle new user creation
+CREATE OR REPLACE FUNCTION handle_new_user()
+RETURNS TRIGGER 
+SECURITY DEFINER
+SET search_path = public
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    retries integer := 0;
+    max_retries constant integer := 3;
+    profile_exists boolean;
+BEGIN
+    -- Retry loop for profile creation
+    WHILE retries < max_retries LOOP
+        BEGIN
+            -- Check if profile already exists
+            SELECT EXISTS (
+                SELECT 1 FROM profiles WHERE id = NEW.id
+            ) INTO profile_exists;
+
+            IF NOT profile_exists THEN
+                INSERT INTO public.profiles (
+                    id,
+                    email,
+                    name,
+                    role
+                )
+                VALUES (
+                    NEW.id,
+                    NEW.email,
+                    COALESCE(NEW.raw_user_meta_data->>'name', split_part(NEW.email, '@', 1)),
+                    'investor'
+                );
+                
+                RETURN NEW;
+            END IF;
+
+            -- Profile exists, return successfully
+            RETURN NEW;
+
+        EXCEPTION WHEN OTHERS THEN
+            -- Log error
+            INSERT INTO auth_errors (
+                user_id,
+                error_type,
+                error_message
+            ) VALUES (
+                NEW.id,
+                'PROFILE_CREATION_ERROR',
+                SQLERRM
+            );
+            
+            -- Increment retry counter
+            retries := retries + 1;
+            
+            IF retries < max_retries THEN
+                -- Wait briefly before retrying (exponential backoff)
+                PERFORM pg_sleep(power(2, retries - 1) * 0.1);
+                CONTINUE;
+            END IF;
+        END;
+    END LOOP;
+
+    -- If we get here, all retries failed but we still want to create the user
+    RETURN NEW;
+END;
+$$;
+
+-- Create trigger for new user creation
+CREATE TRIGGER on_auth_user_created
+    AFTER INSERT ON auth.users
+    FOR EACH ROW
+    EXECUTE FUNCTION handle_new_user();
+
+-- Create indexes for performance
+CREATE INDEX IF NOT EXISTS idx_profiles_lookup ON profiles(id, email, role);
+CREATE INDEX IF NOT EXISTS idx_auth_errors_user ON auth_errors(user_id, created_at DESC);
